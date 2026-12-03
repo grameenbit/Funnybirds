@@ -1,0 +1,65 @@
+name: Flutter Build
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+env:
+  ACTIONS_AUDIT_NODE_VERSION: 'false'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Ensure Android & Web Platforms Exist
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --no-pub .
+          fi
+          if [ ! -d "web" ] || [ ! -f "web/index.html" ]; then
+            flutter create --platforms=web --no-pub .
+          fi
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build APK
+        run: |
+          flutter build apk --release || flutter build apk --debug
+          mkdir -p _apk_out
+          find build/app/outputs/flutter-apk -maxdepth 2 -name "*.apk" -exec cp {} _apk_out/ \;
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: _apk_out/*.apk
+
+      - name: Build Flutter Web Preview (web-dist)
+        id: build_web
+        continue-on-error: true
+        run: flutter build web --release --base-href=/ --no-tree-shake-icons
+
+      - name: Upload Web Preview Artifact
+        if: steps.build_web.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: build/web/
+          if-no-files-found: ignore
