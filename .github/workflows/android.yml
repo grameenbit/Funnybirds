@@ -1,0 +1,783 @@
+name: Android Build
+
+on:
+  push:
+    branches: [ "main", "master", "builds/**" ]
+  workflow_dispatch:
+
+env:
+  ACTIONS_AUDIT_NODE_VERSION: 'false'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Gradle Preflight Setup
+        run: |
+          # pencode-gradle-preflight-v2
+          python3 - << 'PYEOF'
+          import os, re, shutil
+
+          broken_pkg_dir = os.path.join("app", "src", "main", "java", chr(36) + "pkgPath")
+          detected_pkg = "com.example.myandroidapp"
+          if os.path.isdir(broken_pkg_dir):
+              for fn in os.listdir(broken_pkg_dir):
+                  fp = os.path.join(broken_pkg_dir, fn)
+                  if os.path.isfile(fp) and fn.endswith(".kt"):
+                      with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                          m_pkg = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)', f.read(), re.MULTILINE)
+                      if m_pkg:
+                          detected_pkg = m_pkg.group(1)
+                      real_dir = os.path.join("app", "src", "main", "java", *detected_pkg.split("."))
+                      os.makedirs(real_dir, exist_ok=True)
+                      shutil.move(fp, os.path.join(real_dir, fn))
+              try:
+                  shutil.rmtree(broken_pkg_dir)
+              except Exception:
+                  pass
+          else:
+              for root_dir in ["app/src/main/java", "app/src/main/kotlin", "src/main/java", "src/main/kotlin"]:
+                  if os.path.isdir(root_dir):
+                      for dp, _, fns in os.walk(root_dir):
+                          for fn in fns:
+                              if fn.endswith(".kt"):
+                                  with open(os.path.join(dp, fn), "r", encoding="utf-8", errors="ignore") as f:
+                                      m_pkg = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)', f.read(), re.MULTILINE)
+                                  if m_pkg:
+                                      detected_pkg = m_pkg.group(1)
+                                      break
+
+          for gp_file in ["app/build.gradle.kts", "build.gradle.kts"]:
+              if os.path.isfile(gp_file):
+                  with open(gp_file, "r", encoding="utf-8", errors="ignore") as f:
+                      gtxt = f.read()
+                  new_gtxt = gtxt.replace(chr(36) + "pkgName", detected_pkg)
+                  if new_gtxt != gtxt:
+                      with open(gp_file, "w", encoding="utf-8") as f:
+                          f.write(new_gtxt)
+
+          for mf_file in ["app/src/main/AndroidManifest.xml", "src/main/AndroidManifest.xml"]:
+              if os.path.isfile(mf_file):
+                  with open(mf_file, "r", encoding="utf-8", errors="ignore") as f:
+                      mtxt = f.read()
+                  new_mtxt = mtxt.replace(chr(36) + "appLabel", "My Android App")
+                  if new_mtxt != mtxt:
+                      with open(mf_file, "w", encoding="utf-8") as f:
+                          f.write(new_mtxt)
+
+          has_app = os.path.isfile("app/build.gradle.kts") or os.path.isfile("app/build.gradle")
+          has_root_kts = os.path.isfile("build.gradle.kts")
+          has_root_groovy = os.path.isfile("build.gradle")
+
+          compose_to_kotlin = {
+              "1.4.3": "1.8.10", "1.4.4": "1.8.10", "1.4.5": "1.8.20",
+              "1.4.6": "1.8.20", "1.4.7": "1.8.21", "1.4.8": "1.8.22",
+              "1.5.0": "1.9.0", "1.5.1": "1.9.0", "1.5.2": "1.9.0",
+              "1.5.3": "1.9.10", "1.5.4": "1.9.20", "1.5.5": "1.9.20",
+              "1.5.6": "1.9.21", "1.5.7": "1.9.21", "1.5.8": "1.9.22",
+              "1.5.9": "1.9.22", "1.5.10": "1.9.22", "1.5.11": "1.9.23",
+              "1.5.12": "1.9.23", "1.5.13": "1.9.23", "1.5.14": "1.9.24",
+              "1.5.15": "1.9.25",
+          }
+          kt_ver = "1.9.22"
+          agp_ver = "8.2.2"
+          for candidate in ["app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle"]:
+              if os.path.isfile(candidate):
+                  with open(candidate, "r", encoding="utf-8", errors="ignore") as f:
+                      txt = f.read()
+                  m = re.search(r'kotlinCompilerExtensionVersion\s*=?\s*["\']([0-9.]+)["\']', txt)
+                  if m and m.group(1) in compose_to_kotlin:
+                      kt_ver = compose_to_kotlin[m.group(1)]
+                      break
+
+          if not os.path.isfile("gradle.properties"):
+              with open("gradle.properties", "w", encoding="utf-8") as f:
+                  f.write("org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.enableJetifier=true\n")
+          else:
+              with open("gradle.properties", "r", encoding="utf-8", errors="ignore") as f:
+                  gp = f.read()
+              if "android.useAndroidX" not in gp:
+                  with open("gradle.properties", "a", encoding="utf-8") as f:
+                      f.write("\nandroid.useAndroidX=true\n")
+
+          def inject_plugin_versions_kts(text, apply_false):
+              suffix = " apply false" if apply_false else ""
+              text = re.sub(
+                  r'(id\s*\(\s*["\']com\.android\.(?:application|library)["\']\s*\))(?!\s*version\b)(?:\s*apply\s+(?:false|true))?',
+                  lambda m: m.group(1) + f' version "{agp_ver}"' + suffix,
+                  text
+              )
+              text = re.sub(
+                  r'(id\s*\(\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\))(?!\s*version\b)(?:\s*apply\s+(?:false|true))?',
+                  lambda m: m.group(1) + f' version "{kt_ver}"' + suffix,
+                  text
+              )
+              text = re.sub(
+                  r'(kotlin\s*\(\s*["\']android["\']\s*\))(?!\s*version\b)(?:\s*apply\s+(?:false|true))?',
+                  lambda m: m.group(1) + f' version "{kt_ver}"' + suffix,
+                  text
+              )
+              return text
+
+          if has_app and not has_root_kts and not has_root_groovy:
+              with open("build.gradle.kts", "w", encoding="utf-8") as f:
+                  f.write(
+                      'plugins {\n'
+                      f'    id("com.android.application") version "{agp_ver}" apply false\n'
+                      f'    id("com.android.library") version "{agp_ver}" apply false\n'
+                      f'    id("org.jetbrains.kotlin.android") version "{kt_ver}" apply false\n'
+                      '}\n'
+                  )
+          elif has_root_kts:
+              with open("build.gradle.kts", "r", encoding="utf-8", errors="ignore") as f:
+                  root_txt = f.read()
+              is_single_module = (not has_app) and (re.search(r'\bandroid\s*\{', root_txt) is not None)
+              if "buildscript" not in root_txt:
+                  updated_root = inject_plugin_versions_kts(root_txt, apply_false=(has_app and not is_single_module))
+                  if updated_root != root_txt:
+                      with open("build.gradle.kts", "w", encoding="utf-8") as f:
+                          f.write(updated_root)
+
+          pm_block = (
+              'pluginManagement {\n'
+              '    repositories {\n'
+              '        google()\n'
+              '        mavenCentral()\n'
+              '        gradlePluginPortal()\n'
+              '    }\n'
+              '}\n'
+          )
+          drm_block = (
+              'dependencyResolutionManagement {\n'
+              '    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n'
+              '    repositories {\n'
+              '        google()\n'
+              '        mavenCentral()\n'
+              '    }\n'
+              '}\n'
+          )
+          if not os.path.isfile("settings.gradle.kts") and not os.path.isfile("settings.gradle"):
+              inc = '\ninclude(":app")\n' if has_app else ''
+              with open("settings.gradle.kts", "w", encoding="utf-8") as f:
+                  f.write(pm_block + drm_block + 'rootProject.name = "App"\n' + inc)
+          elif os.path.isfile("settings.gradle.kts"):
+              with open("settings.gradle.kts", "r", encoding="utf-8", errors="ignore") as f:
+                  st = f.read()
+              orig_st = st
+              if "pluginManagement" not in st:
+                  st = pm_block + st
+              if "dependencyResolutionManagement" not in st:
+                  st = re.sub(r'(?m)^(?=rootProject\.name|include\s*\()', drm_block, st, count=1)
+                  if "dependencyResolutionManagement" not in st:
+                      st = st + "\n" + drm_block
+              if has_app and "include" not in st:
+                  st = st + '\ninclude(":app")\n'
+              if not has_app:
+                  st = re.sub(r'(?m)^\s*include\s*\(\s*["\']:app["\']\s*\)\s*\n?', '', st)
+              if st != orig_st:
+                  with open("settings.gradle.kts", "w", encoding="utf-8") as f:
+                      f.write(st)
+          if os.path.isfile("settings.gradle.kts"):
+              with open("settings.gradle.kts", "r", encoding="utf-8", errors="ignore") as f:
+                  st_fix = f.read()
+              repo_label = re.sub(r'[^A-Za-z0-9_.-]', '', os.path.basename(os.getcwd())) or "MyAndroidApp"
+              st_fixed = st_fix.replace(chr(36) + "{rootProjectName}", repo_label).replace(chr(36) + "rootProjectName", repo_label)
+              if st_fixed != st_fix:
+                  with open("settings.gradle.kts", "w", encoding="utf-8") as f:
+                      f.write(st_fixed)
+          PYEOF
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew || true
+
+      - name: Build Debug APK
+        run: |
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug
+          fi
+          mkdir -p _apk_out
+          find . -path "*/build/outputs/apk/debug/*.apk" -not -path "./_cmp_web/*" -exec cp {} _apk_out/ \;
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: _apk_out/*.apk
+
+      - name: Prepare Compose Web Preview (wasmJs)
+        id: prep_web
+        continue-on-error: true
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          import re
+          import textwrap
+          import xml.etree.ElementTree as ET
+
+          src_roots = [p for p in ["app/src/main/java", "app/src/main/kotlin", "src/main/java", "src/main/kotlin"] if os.path.isdir(p)]
+          kt_files = []
+          for root in src_roots:
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      if fn.endswith(".kt"):
+                          kt_files.append((root, os.path.join(dirpath, fn)))
+
+          app_title = "Android App Preview"
+          str_map = {}
+          strings_xml = next((p for p in ["app/src/main/res/values/strings.xml", "src/main/res/values/strings.xml"] if os.path.isfile(p)), "")
+          if strings_xml and os.path.isfile(strings_xml):
+              try:
+                  tree = ET.parse(strings_xml)
+                  for elem in tree.getroot().findall("string"):
+                      raw_k = elem.attrib.get("name", "")
+                      k = re.sub(r'[^A-Za-z0-9_]', '_', raw_k).strip("_")
+                      v = (elem.text or "").strip().replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+                      if k and not k[0].isdigit():
+                          str_map[k] = v
+                          if raw_k == "app_name" and elem.text:
+                              app_title = elem.text.strip()
+              except Exception:
+                  pass
+
+          def skip_str_or_comment(s, i):
+              n = len(s)
+              if i + 1 < n and s[i:i+2] == "//":
+                  j = s.find("\n", i)
+                  return n if j == -1 else j + 1
+              if i + 1 < n and s[i:i+2] == "/*":
+                  j = s.find("*/", i + 2)
+                  return n if j == -1 else j + 2
+              if i + 2 < n and s[i:i+3] == ('"' * 3):
+                  j = s.find('"' * 3, i + 3)
+                  return n if j == -1 else j + 3
+              if s[i] == '"':
+                  i += 1
+                  while i < n:
+                      if s[i] == "\\":
+                          i += 2
+                          continue
+                      if s[i] == '"':
+                          return i + 1
+                      i += 1
+                  return n
+              if s[i] == "'":
+                  i += 1
+                  while i < n:
+                      if s[i] == "\\":
+                          i += 2
+                          continue
+                      if s[i] == "'":
+                          return i + 1
+                      i += 1
+                  return n
+              return -1
+
+          def find_matching_brace(s, open_idx):
+              depth = 0
+              i = open_idx
+              n = len(s)
+              while i < n:
+                  nx = skip_str_or_comment(s, i)
+                  if nx != -1:
+                      i = nx
+                      continue
+                  ch = s[i]
+                  if ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+                  i += 1
+              return -1
+
+          def extract_set_content_body(src):
+              m = re.search(r'\bsetContent\s*\{', src)
+              if not m:
+                  return None
+              open_idx = m.end() - 1
+              close_idx = find_matching_brace(src, open_idx)
+              if close_idx == -1:
+                  return None
+              return src[open_idx + 1:close_idx].strip()
+
+          def strip_activity_class(src):
+              for pat in [
+                  r'(?:@OptIn\([^)]*\)\s*)*class\s+\w+\s*:\s*ComponentActivity\s*(?:\([^)]*\))?\s*\{',
+                  r'(?:@OptIn\([^)]*\)\s*)*class\s+\w+\s*:\s*[A-Za-z0-9_.]*Activity\s*(?:\([^)]*\))?\s*\{'
+              ]:
+                  m = re.search(pat, src)
+                  if m:
+                      open_idx = m.end() - 1
+                      close_idx = find_matching_brace(src, open_idx)
+                      if close_idx != -1:
+                          return src[:m.start()] + "\n" + src[close_idx + 1:]
+              return src
+
+          def rewrite_kotlin(src):
+              out_lines = []
+              skip_imports = (
+                  "import android.os.",
+                  "import android.app.",
+                  "import android.view.",
+                  "import android.graphics.",
+                  "import androidx.activity.",
+                  "import androidx.core.",
+                  "import androidx.appcompat.",
+                  "import androidx.compose.ui.tooling.preview.",
+              )
+              import_rewrites = {
+                  "import android.util.Log": "import pencode.webshim.Log",
+                  "import android.widget.Toast": "import pencode.webshim.Toast",
+                  "import android.content.Context": "import pencode.webshim.Context",
+                  "import android.content.Intent": "import pencode.webshim.Intent",
+                  "import android.net.Uri": "import pencode.webshim.Uri",
+                  "import androidx.compose.ui.platform.LocalContext": "import pencode.webshim.LocalContext",
+                  "import androidx.compose.ui.res.stringResource": "import pencode.webshim.stringResource",
+                  "import androidx.compose.ui.res.painterResource": "import pencode.webshim.painterResource",
+              }
+              for line in src.splitlines():
+                  stripped = line.strip()
+                  replaced = False
+                  for k, v in import_rewrites.items():
+                      if stripped == k or stripped.startswith(k + " "):
+                          out_lines.append(v)
+                          replaced = True
+                          break
+                  if replaced:
+                      continue
+                  if stripped.startswith(skip_imports):
+                      continue
+                  if re.match(r'^@Preview(\(.*\))?$', stripped):
+                      continue
+                  line = line.replace("Dispatchers.IO", "Dispatchers.Default")
+                  line = re.sub(r'\benableEdgeToEdge\([^)]*\)', '', line)
+                  out_lines.append(line)
+              return "\n".join(out_lines)
+
+          web_root = "_cmp_web"
+          k_dir = os.path.join(web_root, "composeApp", "src", "wasmJsMain", "kotlin")
+          r_dir = os.path.join(web_root, "composeApp", "src", "wasmJsMain", "resources")
+          shim_dir = os.path.join(k_dir, "pencode", "webshim")
+          os.makedirs(shim_dir, exist_ok=True)
+          os.makedirs(r_dir, exist_ok=True)
+
+          str_entries = "\n".join([f'        const val {k} = "{v.replace(chr(34), "")}"' for k, v in str_map.items()]) or '        const val app_name = "Android App"'
+          with open(os.path.join(shim_dir, "AndroidWebShims.kt"), "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent('''\
+                  package pencode.webshim
+
+                  import androidx.compose.runtime.Composable
+                  import androidx.compose.ui.graphics.Color
+                  import androidx.compose.ui.graphics.painter.ColorPainter
+                  import androidx.compose.ui.graphics.painter.Painter
+
+                  object Log {
+                      fun d(tag: String, msg: String): Int = 0
+                      fun i(tag: String, msg: String): Int = 0
+                      fun w(tag: String, msg: String): Int = 0
+                      fun e(tag: String, msg: String, tr: Throwable? = null): Int = 0
+                  }
+
+                  class Context
+                  class Intent(val action: String = "")
+                  class Uri {
+                      companion object {
+                          fun parse(s: String): Uri = Uri()
+                      }
+                  }
+
+                  object LocalContext {
+                      val current: Context
+                          @Composable get() = Context()
+                  }
+
+                  object Toast {
+                      const val LENGTH_SHORT = 0
+                      const val LENGTH_LONG = 1
+                      class ToastInstance { fun show() {} }
+                      fun makeText(context: Any?, text: CharSequence, duration: Int): ToastInstance = ToastInstance()
+                  }
+
+                  @Composable
+                  fun stringResource(id: String, vararg formatArgs: Any): String = id
+
+                  @Composable
+                  fun stringResource(id: Int, vararg formatArgs: Any): String = ""
+
+                  @Composable
+                  fun painterResource(id: Any): Painter = ColorPainter(Color.Transparent)
+              '''))
+
+          entry_pkg = None
+          found_root = False
+          pkgs_seen = set()
+
+          for base_root, full_path in kt_files:
+              rel = os.path.relpath(full_path, base_root)
+              with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                  raw = f.read()
+
+              pkg_match = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)', raw, re.MULTILINE)
+              pkg_name = pkg_match.group(1) if pkg_match else ""
+              if pkg_name:
+                  pkgs_seen.add(pkg_name)
+
+              set_content_body = extract_set_content_body(raw)
+              cleaned = rewrite_kotlin(raw)
+              if set_content_body is not None and not found_root:
+                  found_root = True
+                  entry_pkg = pkg_name
+                  cleaned = strip_activity_class(cleaned)
+                  cleaned_body = rewrite_kotlin(set_content_body)
+                  cleaned += f"\n\n@androidx.compose.runtime.Composable\nfun PencodeWebRoot() {{\n{cleaned_body}\n}}\n"
+              else:
+                  cleaned = strip_activity_class(cleaned)
+
+              dest_path = os.path.join(k_dir, rel)
+              os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+              with open(dest_path, "w", encoding="utf-8") as f:
+                  f.write(cleaned)
+
+          if not found_root:
+              target_pkg = entry_pkg or (sorted(pkgs_seen)[0] if pkgs_seen else "pencode.preview")
+              entry_pkg = target_pkg
+              pkg_path = os.path.join(k_dir, *target_pkg.split("."))
+              os.makedirs(pkg_path, exist_ok=True)
+              safe_title = app_title.replace("\\", "\\\\").replace('"', '\\"')
+              with open(os.path.join(pkg_path, "FallbackRoot.kt"), "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent('''\
+                      package __PKG__
+
+                      import androidx.compose.foundation.layout.*
+                      import androidx.compose.material3.*
+                      import androidx.compose.runtime.Composable
+                      import androidx.compose.ui.Alignment
+                      import androidx.compose.ui.Modifier
+                      import androidx.compose.ui.unit.dp
+
+                      @Composable
+                      fun PencodeWebRoot() {
+                          MaterialTheme {
+                              Surface(modifier = Modifier.fillMaxSize()) {
+                                  Column(
+                                      modifier = Modifier.fillMaxSize().padding(24.dp),
+                                      verticalArrangement = Arrangement.Center,
+                                      horizontalAlignment = Alignment.CenterHorizontally
+                                  ) {
+                                      Text("__TITLE__", style = MaterialTheme.typography.headlineMedium)
+                                      Spacer(modifier = Modifier.height(12.dp))
+                                      Text("Web preview compiled via Compose Multiplatform (Wasm).")
+                                  }
+                              }
+                          }
+                      }
+                  ''').replace("__PKG__", target_pkg).replace("__TITLE__", safe_title))
+
+          for p in (pkgs_seen | ({entry_pkg} if entry_pkg else set())):
+              if not p:
+                  continue
+              p_dir = os.path.join(k_dir, *p.split("."))
+              os.makedirs(p_dir, exist_ok=True)
+              r_file = os.path.join(p_dir, "PencodeGeneratedR.kt")
+              if not os.path.exists(r_file):
+                  with open(r_file, "w", encoding="utf-8") as f:
+                      f.write(textwrap.dedent('''\
+                          package __PKG__
+
+                          object R {
+                              object string {
+                          __STR__
+                              }
+                              object drawable
+                              object color
+                          }
+                      ''').replace("__PKG__", p).replace("__STR__", str_entries))
+
+          pkg_header = f"package {entry_pkg}\n\n" if entry_pkg else ""
+          entry_dir = os.path.join(k_dir, *entry_pkg.split(".")) if entry_pkg else k_dir
+          os.makedirs(entry_dir, exist_ok=True)
+          with open(os.path.join(entry_dir, "WebEntry.kt"), "w", encoding="utf-8") as f:
+              f.write(pkg_header + textwrap.dedent('''\
+                  import androidx.compose.ui.ExperimentalComposeUiApi
+                  import androidx.compose.ui.window.ComposeViewport
+                  import kotlinx.browser.document
+
+                  @OptIn(ExperimentalComposeUiApi::class)
+                  fun main() {
+                      val target = document.getElementById("ComposeTarget") ?: document.body ?: return
+                      ComposeViewport(target) {
+                          PencodeWebRoot()
+                      }
+                  }
+              '''))
+
+          safe_html_title = app_title.replace("<", "").replace(">", "")
+          with open(os.path.join(r_dir, "index.html"), "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent('''\
+                  <!DOCTYPE html>
+                  <html lang="en">
+                  <head>
+                      <meta charset="UTF-8">
+                      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+                      <title>__TITLE__</title>
+                      <style>
+                          html, body, #ComposeTarget {
+                              width: 100%;
+                              height: 100%;
+                              margin: 0;
+                              padding: 0;
+                              overflow: hidden;
+                              background-color: #0F172A;
+                              position: relative;
+                              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                          }
+                          #pencode-boot-loader {
+                              position: fixed;
+                              inset: 0;
+                              display: flex;
+                              flex-direction: column;
+                              align-items: center;
+                              justify-content: center;
+                              gap: 12px;
+                              color: #CBD5E1;
+                              font-size: 13px;
+                              z-index: 10;
+                              pointer-events: none;
+                          }
+                          .pencode-spinner {
+                              width: 28px;
+                              height: 28px;
+                              border: 3px solid rgba(56, 189, 248, 0.2);
+                              border-top-color: #38BDF8;
+                              border-radius: 50%;
+                              animation: pencode-spin 0.8s linear infinite;
+                          }
+                          @keyframes pencode-spin {
+                              to { transform: rotate(360deg); }
+                          }
+                          #pencode-boot-error {
+                              display: none;
+                              position: fixed;
+                              inset: 16px;
+                              margin: auto;
+                              max-width: 460px;
+                              max-height: 70vh;
+                              overflow: auto;
+                              background: #1E293B;
+                              color: #F8FAFC;
+                              border: 1px solid rgba(248, 113, 113, 0.5);
+                              border-radius: 12px;
+                              padding: 16px;
+                              font-size: 13px;
+                              line-height: 1.5;
+                              z-index: 20;
+                          }
+                      </style>
+                  </head>
+                  <body>
+                      <div id="ComposeTarget"></div>
+                      <div id="pencode-boot-loader">
+                          <div class="pencode-spinner"></div>
+                          <div>Loading Android Web Preview...</div>
+                      </div>
+                      <div id="pencode-boot-error"></div>
+                      <script>
+                          (function() {
+                              var loader = document.getElementById('pencode-boot-loader');
+                              var errBox = document.getElementById('pencode-boot-error');
+                              function hideLoader() {
+                                  if (loader) loader.style.display = 'none';
+                              }
+                              function showError(msg) {
+                                  hideLoader();
+                                  if (errBox) {
+                                      errBox.style.display = 'block';
+                                      errBox.innerHTML = '<strong style="color:#F87171;">Preview Runtime Error</strong><br><br>' +
+                                          String(msg).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                                  }
+                              }
+                              window.addEventListener('error', function(e) {
+                                  showError(e.message || (e.error && e.error.message) || 'Failed to execute composeApp.js');
+                              });
+                              window.addEventListener('unhandledrejection', function(e) {
+                                  var r = e.reason;
+                                  showError((r && (r.message || r.toString())) || 'Unhandled WebAssembly error');
+                              });
+                              if (typeof WebAssembly === 'undefined') {
+                                  showError('WebAssembly is not supported by this WebView.');
+                                  return;
+                              }
+                              if (!window.__pencode_wasm_patched__) {
+                                  window.__pencode_wasm_patched__ = true;
+                                  function isWasmMagic(buf) {
+                                      if (!buf || buf.byteLength < 4) return false;
+                                      var b = new Uint8Array(buf, 0, 4);
+                                      return b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d;
+                                  }
+                                  async function readAndValidateWasm(resp, origErr) {
+                                      if (!resp || typeof resp.clone !== 'function') {
+                                          throw origErr || new Error('Wasm fetch failed without a Response');
+                                      }
+                                      if (!resp.ok) {
+                                          var ctErr = resp.headers ? (resp.headers.get('content-type') || 'unknown') : 'unknown';
+                                          throw new Error('HTTP ' + resp.status + ' (' + ctErr + ') loading ' + (resp.url || 'wasm'));
+                                      }
+                                      var buf = await resp.clone().arrayBuffer();
+                                      if (!isWasmMagic(buf)) {
+                                          var ct = resp.headers ? (resp.headers.get('content-type') || 'unknown') : 'unknown';
+                                          throw new Error('Expected Wasm binary from ' + (resp.url || 'unknown') + ' (type=' + ct + ', bytes=' + buf.byteLength + ')');
+                                      }
+                                      return buf;
+                                  }
+                                  var origInst = WebAssembly.instantiateStreaming;
+                                  if (typeof origInst === 'function') {
+                                      WebAssembly.instantiateStreaming = function(source, importObject) {
+                                          return Promise.resolve(source).then(function(resp) {
+                                              var backup = (resp && typeof resp.clone === 'function') ? resp.clone() : null;
+                                              return origInst.call(WebAssembly, Promise.resolve(resp), importObject).catch(function(err) {
+                                                  return readAndValidateWasm(backup, err).then(function(buf) {
+                                                      return WebAssembly.instantiate(buf, importObject);
+                                                  });
+                                              });
+                                          });
+                                      };
+                                  }
+                                  var origComp = WebAssembly.compileStreaming;
+                                  if (typeof origComp === 'function') {
+                                      WebAssembly.compileStreaming = function(source) {
+                                          return Promise.resolve(source).then(function(resp) {
+                                              var backup = (resp && typeof resp.clone === 'function') ? resp.clone() : null;
+                                              return origComp.call(WebAssembly, Promise.resolve(resp)).catch(function(err) {
+                                                  return readAndValidateWasm(backup, err).then(function(buf) {
+                                                      return WebAssembly.compile(buf);
+                                                  });
+                                              });
+                                          });
+                                      };
+                                  }
+                              }
+                              function checkCanvas() {
+                                  if (document.querySelector('canvas')) {
+                                      hideLoader();
+                                      return true;
+                                  }
+                                  return false;
+                              }
+                              var obs = new MutationObserver(function() {
+                                  if (checkCanvas()) obs.disconnect();
+                              });
+                              obs.observe(document.body, { childList: true, subtree: true });
+                              setTimeout(function() {
+                                  if (!checkCanvas() && errBox && errBox.style.display !== 'block') {
+                                      showError('Preview canvas did not initialize. Your Android WebView may need an update to support Compose WasmGC.');
+                                  }
+                              }, 12000);
+                          })();
+                      </script>
+                      <script src="composeApp.js"></script>
+                  </body>
+                  </html>
+              ''').replace("__TITLE__", safe_html_title))
+
+          with open(os.path.join(web_root, "gradle.properties"), "w", encoding="utf-8") as f:
+              f.write("org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8\nkotlin.code.style=official\n")
+
+          with open(os.path.join(web_root, "settings.gradle.kts"), "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent('''\
+                  rootProject.name = "PencodeWebPreview"
+                  pluginManagement {
+                      repositories {
+                          google()
+                          mavenCentral()
+                          gradlePluginPortal()
+                      }
+                  }
+                  dependencyResolutionManagement {
+                      repositories {
+                          google()
+                          mavenCentral()
+                      }
+                  }
+                  include(":composeApp")
+              '''))
+
+          with open(os.path.join(web_root, "build.gradle.kts"), "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent('''\
+                  plugins {
+                      id("org.jetbrains.kotlin.multiplatform") version "2.0.21" apply false
+                      id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+                      id("org.jetbrains.compose") version "1.7.0" apply false
+                  }
+              '''))
+
+          comp_gradle_dir = os.path.join(web_root, "composeApp")
+          os.makedirs(comp_gradle_dir, exist_ok=True)
+          with open(os.path.join(comp_gradle_dir, "build.gradle.kts"), "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent('''\
+                  import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+
+                  plugins {
+                      id("org.jetbrains.kotlin.multiplatform")
+                      id("org.jetbrains.kotlin.plugin.compose")
+                      id("org.jetbrains.compose")
+                  }
+
+                  kotlin {
+                      @OptIn(ExperimentalWasmDsl::class)
+                      wasmJs {
+                          moduleName = "composeApp"
+                          browser {
+                              commonWebpackConfig {
+                                  outputFileName = "composeApp.js"
+                              }
+                          }
+                          binaries.executable()
+                      }
+
+                      sourceSets {
+                          val wasmJsMain by getting {
+                              dependencies {
+                                  implementation(compose.runtime)
+                                  implementation(compose.foundation)
+                                  implementation(compose.material3)
+                                  implementation(compose.ui)
+                                  implementation(compose.materialIconsExtended)
+                              }
+                          }
+                      }
+                  }
+              '''))
+          print(f"Prepared Compose Web preview workspace (found_root={found_root}, files={len(kt_files)})")
+          PYEOF
+
+      - name: Build Compose Web Preview (web-dist)
+        id: build_web
+        if: steps.prep_web.outcome == 'success'
+        continue-on-error: true
+        run: gradle -p _cmp_web :composeApp:wasmJsBrowserDistribution --no-daemon
+
+      - name: Upload Web Preview Artifact
+        if: steps.build_web.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: _cmp_web/composeApp/build/dist/wasmJs/productionExecutable/
+          if-no-files-found: ignore
